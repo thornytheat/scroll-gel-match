@@ -48,8 +48,10 @@
 | `GET /routes` | `200` | 返回所有注册路由元数据列表 |
 | `GET /gallery/db` | `200` | 返回文保库规则列表、检查点总数、已提交与已撤回批次数 |
 | `POST /gallery/rules` | `201` / `400` | 请求体含 `rule_epoch`、`description`、可选 `weights` 与 `bias`，初始化 `version_seq=0` 基线快照 |
-| `POST /gallery/silica/rank` | `200` / `400` / `409` | 请求体含 `batch_id`、`shard_id`、`rule_epoch`、`observations` 及可选 `expected_version_seq`/`window`；同 `batch_id` 同载荷幂等返回，异载荷或乐观锁版本过期返回 `409` |
-| `POST /gallery/shards/retract` | `200` / `404` | 请求体含 `shard_id`、`rule_epoch`、`reason`，撤回对应分片并写入回滚检查点 |
+| `POST /gallery/silica/rank` | `200` / `400` / `409` | 请求体含 `batch_id`、`shard_id`、`rule_epoch`、`observations` 及可选 `expected_version_seq`/`window`；同 `batch_id` 同载荷幂等返回，异载荷或乐观锁版本过期返回 `409`。响应中 `batch_receipt.weights`、`batch_receipt.leaderboard`、`updated_weights` 与 `leaderboard` 均取自同一 `version_seq` |
+| `POST /gallery/shards/retract` | `200` / `400` / `404` | 请求体含 `shard_id`、`rule_epoch`、`reason` 与可选 `dry_run`。撤回改为**反事实重建**：精确移除撤回快照中该分片的已提交批次后，从该分片首个批次之前的洁净状态重放其后所有存活批次（含撤回开始后才提交的补报，即使落在同一分片），使权重与榜单同"从未收到这些批次"时严格一致。`dry_run=true` 仅返回重建计划（`plan`）不写入。响应含 `retracted_batch_ids`、`restored_from_version`、`new_checkpoint_version`、`restored_weights`、`restored_leaderboard`。若历史批次缺少重放载荷或未配置重放器，返回 `400` 而不做不安全的回滚 |
+
+> 撤回与补报并发时以单写事务串行化：补报在撤回重建期间照常入账，重建发布时会补放这些批次，因此"账本"与"榜单"始终同版。撤回中断（进程被杀）时整个发布事务回滚，已确认的撤回与补报均不受影响，重启后可安全重试。撤回重建的耗时约为重放存活批次一次，峰值内存与存活批次规模线性相关，不随榜单规模平方膨胀。
 
 ## 4. 数值验收与性能指标
 

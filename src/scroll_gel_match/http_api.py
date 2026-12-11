@@ -14,6 +14,7 @@ from scroll_gel_match.desiccant_sum.contracts import ShardEpochConflictError
 from scroll_gel_match.gallery_db.contracts import (
     BatchConflictError,
     OptimisticLockError,
+    RetractionReplayError,
     ShardNotFoundError,
 )
 from scroll_gel_match.rh_scaler.contracts import ScalerEpochMismatchError
@@ -119,6 +120,7 @@ class GalleryApiHandler(BaseHTTPRequestHandler):
         except (
             ValueError,
             KeyError,
+            RetractionReplayError,
             ScalerEpochMismatchError,
             ShardEpochConflictError,
             RankerEpochMismatchError,
@@ -176,6 +178,10 @@ class GalleryApiHandler(BaseHTTPRequestHandler):
         reason = str(payload.get("reason", "late_hall_retraction")).strip()
         if not shard_id or not rule_epoch:
             raise ValueError("shard_id and rule_epoch are required")
+        if bool(payload.get("dry_run", False)):
+            plan = self.server.pipeline.plan_retraction(shard_id, rule_epoch)
+            self._send_json(HTTPStatus.OK, {"dry_run": True, "plan": plan.to_dict()})
+            return
         receipt = self.server.pipeline.retract_shard(
             shard_id=shard_id,
             rule_epoch=rule_epoch,

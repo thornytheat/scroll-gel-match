@@ -36,7 +36,7 @@ PYTHONPATH=src python3 -m scroll_gel_match serve --host 127.0.0.1 --port 8080 --
 - `desiccant_sum`：多展厅分片确定性归约（规范排序 + 高精度锚点平移二阶矩归约），保证单条、微批、合批、乱序与展厅分片五态一致，并抵御大偏移抵消。
 - `mold_guard`：离群展柜密封胶条失效与温湿度探头尖峰分片降权隔离、物理安全界限裁决，以及宋元绢本等超窄湿幅长尾展品保护。
 - `bead_ranker`：规则代次锁定的调湿剂规格配对精排模型、正则化梯度微批累积、换版强制清零隔离、梯度范数裁剪与平局确定性排序。
-- `gallery_db`：SQLite WAL 持久化文保库，提供规则版本登记、批次幂等去重回执、乐观锁版本冲突检测与迟到展厅分片撤回回滚。
+- `gallery_db`：SQLite WAL 持久化文保库，提供规则版本登记、批次幂等去重回执、乐观锁版本冲突检测、单写事务原子提交，以及迟到展厅分片的反事实重放式撤回与崩溃安全发布。
 - `humidity_eval`：批前/批后候选规格排序一致性与评分残差对账、五态等价对拍验证器及 `O(N)` 吞吐/P95/`tracemalloc` 内存基准。
 
 ## HTTP JSON 接口一览
@@ -48,7 +48,7 @@ PYTHONPATH=src python3 -m scroll_gel_match serve --host 127.0.0.1 --port 8080 --
 - `GET /gallery/db`：查询文保库规则版本、检查点与已提交/已撤回批次统计。
 - `POST /gallery/rules`：登记新展陈规则代次与基线权重。
 - `POST /gallery/silica/rank`：提交展柜微批观测、执行调湿硅胶配对精排并持久化检查点。
-- `POST /gallery/shards/retract`：撤回迟到或异常展厅分片并将精排权重回滚至撤回前洁净快照。
+- `POST /gallery/shards/retract`：撤回迟到或异常展厅分片，并对其后存活批次（含并发补报）做反事实重放，使权重与榜单同"从未收到这些批次"时一致；支持 `dry_run` 预演。
 
 ## 容器化部署（可选）
 

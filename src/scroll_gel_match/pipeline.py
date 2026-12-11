@@ -18,7 +18,9 @@ from scroll_gel_match.gallery_db.contracts import (
     BatchCommitReceipt,
     GalleryDbSummary,
     RuleVersionRecord,
+    ShardRetractionPlan,
     ShardRetractionReceipt,
+    WeightCheckpointRecord,
 )
 from scroll_gel_match.gallery_db.service import GalleryVaultRepository
 from scroll_gel_match.humidity_eval.contracts import FiveModeParityReport, ThroughputBenchReport
@@ -43,7 +45,11 @@ class RankBatchRequest:
 
 @dataclass(frozen=True)
 class RankBatchOutcome:
-    """Structured result of running one silica-gel ranking batch through the pipeline."""
+    """Structured result of running one silica-gel ranking batch through the pipeline.
+
+    ``updated_weights``, ``rankings`` and ``batch_receipt`` all describe the same checkpoint
+    version, so a confirmation can never pair weights from one revision with a board from another.
+    """
 
     batch_receipt: BatchCommitReceipt
     shard_digest: HallShardDigest
@@ -59,10 +65,53 @@ class RankBatchOutcome:
             "shard_digest": self.shard_digest.to_dict(),
             "guard_report": self.guard_report.to_dict(),
             "updated_weights": self.updated_weights.to_dict(),
+            "leaderboard": [dict(item) for item in self.batch_receipt.leaderboard],
             "dropped_boundary_count": self.dropped_boundary_count,
             "masked_padding_pairs": self.masked_padding_pairs,
             "rankings": [r.to_dict() for r in self.rankings],
         }
+
+
+@dataclass(frozen=True)
+class _BatchEvaluation:
+    """Deterministic model step for one batch, independent of any persisted state."""
+
+    weights: RankerWeights
+    batch_board: dict[str, list[str]]
+    summary: dict[str, Any]
+    shard_digest: HallShardDigest
+    guard_report: GuardAuditReport
+    rankings: tuple[VitrineRankingResult, ...]
+    dropped_boundary_count: int
+    masked_padding_pairs: int
+
+
+def _observation_to_payload(obs: VitrineObservation) -> dict[str, Any]:
+    return {
+        "vitrine_id": obs.vitrine_id, "hall_id": obs.hall_id, "inspection_epoch_ms": obs.inspection_epoch_ms,
+        "artifact_tier": obs.artifact_tier, "target_rh_pct": obs.target_rh_pct,
+        "rh_band_half_width": obs.rh_band_half_width, "measured_rh_pct": obs.measured_rh_pct,
+        "air_exchange_rate": obs.air_exchange_rate, "volume_to_gel_ratio": obs.volume_to_gel_ratio,
+        "seasonal_temp_span_c": obs.seasonal_temp_span_c, "slot_active": obs.slot_active,
+        "is_padding": obs.is_padding, "preferred_grade_code": obs.preferred_grade_code,
+    }
+
+
+def _request_from_replay(payload: dict[str, Any]) -> RankBatchRequest:
+    window = None
+    raw_window = payload.get("window")
+    if isinstance(raw_window, dict):
+        window = InspectionWindow(str(raw_window["window_id"]), int(raw_window["start_ms"]), int(raw_window["end_ms"]))
+    return RankBatchRequest(
+        batch_id=str(payload["batch_id"]), shard_id=str(payload["shard_id"]),
+        rule_epoch=str(payload["rule_epoch"]),
+        observations=tuple(parse_observation_dict(item) for item in payload.get("observations", [])),
+        window=window, micro_batch_size=int(payload.get("micro_batch_size", 4)),
+    )
+
+
+def _board_from_items(items: Sequence[dict[str, Any]] | None) -> dict[str, list[str]]:
+    return {str(item["vitrine_id"]): [str(g) for g in item["grade_order"]] for item in (items or ())}
 
 
 def _payload_digest(request: RankBatchRequest) -> str:
@@ -113,6 +162,7 @@ class GalleryMatchPipeline:
         self._guard = MoldGuardService()
         self._repo = GalleryVaultRepository(db_path=db_path)
         self._eval = HumidityEvalService(self._catalog, self._scaler, self._reducer, self._guard)
+        self._repo.set_replayer(self._replay_payload)
 
     def close(self) -> None:
         self._repo.close()
@@ -135,15 +185,13 @@ class GalleryMatchPipeline:
         init_w = default_ranker_weights(rule_epoch=rule_epoch, weights=weights, bias=bias)
         return self._repo.register_rule_version(rule_epoch, description, init_w)
 
-    def process_rank_batch(self, request: RankBatchRequest) -> RankBatchOutcome:
-        """Run a full micro-batch matching pass and persist the versioned checkpoint."""
-        latest_cp = self._repo.get_latest_checkpoint(request.rule_epoch)
-        if latest_cp is None:
-            self.register_rule(request.rule_epoch, f"Auto-registered conservation rule {request.rule_epoch}")
-            latest_cp = self._repo.get_latest_checkpoint(request.rule_epoch)
-        assert latest_cp is not None
-
-        expected_ver = latest_cp.version_seq if request.expected_version_seq is None else int(request.expected_version_seq)
+    def _evaluate_batch(
+        self,
+        request: RankBatchRequest,
+        base_weights: RankerWeights,
+        base_board: dict[str, list[str]] | None = None,
+    ) -> _BatchEvaluation:
+        """Deterministically derive one batch's model step from a given base model state."""
         ingest = self._catalog.ingest_observations(request.observations, request.rule_epoch, window=request.window)
         scaled = self._scaler.transform_batch(ingest.records, self._scaler.fit(ingest.records, request.rule_epoch))
         guard_report = self._guard.audit_vectors(scaled)
@@ -152,7 +200,7 @@ class GalleryMatchPipeline:
         slices = self._catalog.slice_micro_batches(ingest.records, max(1, request.micro_batch_size), request.rule_epoch)
         vec_by_key = {v.canonical_key: v for v in scaled}
         shard_digests: list[HallShardDigest] = []
-        ranker = BeadRankerService(request.rule_epoch, initial_weights=latest_cp.weights)
+        ranker = BeadRankerService(request.rule_epoch, initial_weights=base_weights)
         for sl in slices:
             sub_vecs = [vec_by_key[r.canonical_key] for r in sl.records]
             shard_digests.append(self._reducer.reduce_vectors(sub_vecs, sl.shard_id, request.rule_epoch, sample_weights=weight_map))
@@ -165,25 +213,87 @@ class GalleryMatchPipeline:
         )
         updated_weights = ranker.apply_accumulated_step()
         rankings = ranker.score_and_rank(scaled, guard_report=guard_report, weights_override=updated_weights)
-
-        receipt = self._repo.commit_batch_checkpoint(
-            request.batch_id, request.shard_id, request.rule_epoch, _payload_digest(request),
-            expected_ver, updated_weights,
+        batch_board = {r.vitrine_id: [c.grade_code for c in r.candidates] for r in rankings}
+        return _BatchEvaluation(
+            updated_weights,
+            self._compose_board(base_board or {}, batch_board),
             {
                 "active_pairs": ingest.active_pairs, "masked_padding_pairs": ingest.masked_padding_pairs,
                 "dropped_boundary_count": ingest.dropped_boundary_count,
                 "digest_sha256": merged_digest.canonical_digest_sha256,
                 "top_recommendations": {r.vitrine_id: r.top_grade_code for r in rankings},
             },
+            merged_digest, guard_report, rankings, ingest.dropped_boundary_count, ingest.masked_padding_pairs,
         )
-        final_cp = self._repo.get_checkpoint_by_version(request.rule_epoch, receipt.version_seq)
+
+    @staticmethod
+    def _compose_board(base_board: dict[str, list[str]], batch_board: dict[str, list[str]]) -> dict[str, list[str]]:
+        merged = {vid: list(order) for vid, order in base_board.items()}
+        merged.update({vid: list(order) for vid, order in batch_board.items()})
+        return merged
+
+    def _replay_payload(self, replay_payload: dict[str, Any], base_weights: RankerWeights, base_board: dict[str, list[str]]) -> tuple[RankerWeights, dict[str, list[str]], dict[str, Any]]:
+        """Rebuild one batch's leaderboard entries from replayed weights only."""
+        request = _request_from_replay(replay_payload)
+        if request.rule_epoch != base_weights.rule_epoch:
+            raise ValueError(f"Replay epoch '{request.rule_epoch}' != base epoch '{base_weights.rule_epoch}'")
+        evaluated = self._evaluate_batch(request, base_weights, base_board)
+        return evaluated.weights, evaluated.batch_board, evaluated.summary
+
+    def process_rank_batch(self, request: RankBatchRequest) -> RankBatchOutcome:
+        """Run a full micro-batch matching pass and persist the versioned checkpoint."""
+        if self._repo.get_latest_checkpoint(request.rule_epoch) is None:
+            self.register_rule(request.rule_epoch, f"Auto-registered conservation rule {request.rule_epoch}")
+
+        replay_payload = {
+            "batch_id": request.batch_id, "shard_id": request.shard_id, "rule_epoch": request.rule_epoch,
+            "micro_batch_size": max(1, request.micro_batch_size),
+            "window": None if request.window is None else {
+                "window_id": request.window.window_id, "start_ms": request.window.start_ms, "end_ms": request.window.end_ms,
+            },
+            "observations": [_observation_to_payload(o) for o in request.observations],
+        }
+        evaluated: _BatchEvaluation | None = None
+
+        def compute(base_weights: RankerWeights, current_board: dict[str, list[str]]):
+            nonlocal evaluated
+            evaluated = self._evaluate_batch(request, base_weights, current_board)
+            return evaluated.weights, evaluated.batch_board, evaluated.summary
+
+        receipt, _state, computed = self._repo.apply_batch_checkpoint(
+            request.batch_id, request.shard_id, request.rule_epoch, _payload_digest(request),
+            request.expected_version_seq, compute, replay_payload,
+        )
+        if computed is None:
+            # Idempotent replay: report the stored artifacts of the committed version, recomputing
+            # display values under the committed weights so weights and rankings share one version.
+            stored_summary = dict(receipt.summary)
+            evaluation = self._evaluate_batch(request, receipt.weights or default_ranker_weights(request.rule_epoch))
+            return RankBatchOutcome(
+                receipt, evaluation.shard_digest, evaluation.guard_report, receipt.weights or evaluation.weights,
+                evaluation.rankings, int(stored_summary.get("dropped_boundary_count", evaluation.dropped_boundary_count)),
+                int(stored_summary.get("masked_padding_pairs", evaluation.masked_padding_pairs)),
+            )
+        assert evaluated is not None
+        if evaluated.batch_board != _board_from_items(receipt.leaderboard):
+            raise RuntimeError(f"Committed leaderboard diverged from computed step for batch '{receipt.batch_id}'")
         return RankBatchOutcome(
-            receipt, merged_digest, guard_report, final_cp.weights if final_cp is not None else updated_weights,
-            rankings, ingest.dropped_boundary_count, ingest.masked_padding_pairs,
+            receipt, evaluated.shard_digest, evaluated.guard_report, evaluated.weights,
+            evaluated.rankings, evaluated.dropped_boundary_count, evaluated.masked_padding_pairs,
         )
 
     def retract_shard(self, shard_id: str, rule_epoch: str, reason: str = "late_hall_retraction") -> ShardRetractionReceipt:
         return self._repo.retract_hall_shard(shard_id, rule_epoch, reason=reason)
+
+    def plan_retraction(self, shard_id: str, rule_epoch: str) -> ShardRetractionPlan:
+        return self._repo.plan_retraction(shard_id, rule_epoch)
+
+    def current_state(self, rule_epoch: str) -> WeightCheckpointRecord | None:
+        return self._repo.get_current_state(rule_epoch)
+
+    def leaderboard(self, rule_epoch: str) -> tuple[dict[str, Any], ...]:
+        cp = self._repo.get_current_state(rule_epoch)
+        return cp.leaderboard if cp is not None else ()
 
     def db_summary(self) -> GalleryDbSummary:
         return self._repo.get_db_summary()
@@ -225,6 +335,14 @@ class GalleryMatchPipeline:
         )
         second = self.process_rank_batch(RankBatchRequest("fault-b2", "shard-west-fault", epoch, faulty_obs, window=window))
         retraction = self.retract_shard("shard-west-fault", epoch, reason="gasket_probe_fault_detected")
+        restored = self.current_state(epoch)
+        # A legitimate backfill for a healthy hall arrives after recovery and must land on the books.
+        backfill_obs = (
+            VitrineObservation("VIT-SILK-REM-01", "HALL-SONG", 1_760_000_045_000, "rare_rubbing", 48.0, 2.2, 48.3, 0.22, 32.0, 2.4),
+        )
+        backfill = self.process_rank_batch(RankBatchRequest("fault-b3-backfill", "shard-clean", epoch, backfill_obs, window=window))
+        effective_backfill = self._repo.get_effective_batch_state(backfill.batch_receipt.batch_id)
+        latest = self.current_state(epoch)
         offset_moments = self._reducer.reduce_scalar_series([1e9 + 1e-4, 1e9 + 2e-4, 1e9 + 3e-4])
         return {
             "rule_epoch": epoch, "first_commit_version": first.batch_receipt.version_seq,
@@ -235,7 +353,13 @@ class GalleryMatchPipeline:
             "fault_damped_or_quarantined": second.guard_report.damped_outlier_count + second.guard_report.quarantined_count,
             "retracted_restored_version": retraction.restored_from_version,
             "rollback_checkpoint_version": retraction.new_checkpoint_version,
-            "weights_restored_exactly": retraction.restored_weights.weights_sha256 == first.updated_weights.weights_sha256,
+            "weights_restored_exactly": retraction.restored_weights.weights_sha256 == restored.weights.weights_sha256
+            and retraction.restored_weights.weights_sha256 == first.updated_weights.weights_sha256,
+            "backfill_survived_retraction": effective_backfill is not None
+            and effective_backfill.weights.weights_sha256 == latest.weights.weights_sha256
+            and latest.version_seq == backfill.batch_receipt.version_seq,
+            "receipt_matches_live_version": backfill.batch_receipt.weights.weights_sha256 == latest.weights.weights_sha256
+            and backfill.batch_receipt.leaderboard == latest.leaderboard,
             "large_offset_variance": offset_moments.variance,
         }
 

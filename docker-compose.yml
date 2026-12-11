@@ -1,0 +1,11 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "18562:8080"
+    environment:
+      PYTHONPATH: /app/src
+      SCROLL_GEL_DB_PATH: /tmp/scroll_gel_gallery.sqlite3
+    restart: unless-stopped

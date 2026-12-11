@@ -1,0 +1,55 @@
+{
+  "catalog_revision": "SILICA-SPEC-2026.1",
+  "grades": [
+    {
+      "grade_code": "PRO-50-FINE",
+      "display_name": "高缓冲微孔硅胶 50%RH 细粒",
+      "nominal_rh_pct": 50.0,
+      "rh_band_width_pct": 2.0,
+      "buffering_index": 9.4,
+      "recommended_kg_per_m3": 14.0,
+      "suitable_tiers": ["song_yuan_silk", "tang_hemp_scroll", "ming_qing_paper"],
+      "safety_margin_rank": 1
+    },
+    {
+      "grade_code": "PRO-52-SHEET",
+      "display_name": "预调湿复合片材 52%RH",
+      "nominal_rh_pct": 52.0,
+      "rh_band_width_pct": 2.5,
+      "buffering_index": 8.9,
+      "recommended_kg_per_m3": 12.0,
+      "suitable_tiers": ["song_yuan_silk", "ming_qing_paper", "rare_rubbing"],
+      "safety_margin_rank": 2
+    },
+    {
+      "grade_code": "PRO-48-BEAD",
+      "display_name": "低湿窄幅调湿珠 48%RH",
+      "nominal_rh_pct": 48.0,
+      "rh_band_width_pct": 2.2,
+      "buffering_index": 8.6,
+      "recommended_kg_per_m3": 11.5,
+      "suitable_tiers": ["tang_hemp_scroll", "rare_rubbing"],
+      "safety_margin_rank": 3
+    },
+    {
+      "grade_code": "STD-55-GRAN",
+      "display_name": "常规书画调湿颗粒 55%RH",
+      "nominal_rh_pct": 55.0,
+      "rh_band_width_pct": 4.0,
+      "buffering_index": 7.4,
+      "recommended_kg_per_m3": 8.5,
+      "suitable_tiers": ["ming_qing_paper", "general_calligraphy"],
+      "safety_margin_rank": 4
+    },
+    {
+      "grade_code": "STD-45-TRAY",
+      "display_name": "碑帖防潮盒装调湿剂 45%RH",
+      "nominal_rh_pct": 45.0,
+      "rh_band_width_pct": 3.5,
+      "buffering_index": 7.8,
+      "recommended_kg_per_m3": 9.5,
+      "suitable_tiers": ["rare_rubbing", "stone_rubbing", "general_calligraphy"],
+      "safety_margin_rank": 5
+    }
+  ]
+}

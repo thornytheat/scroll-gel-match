@@ -1,0 +1,14 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "scroll-gel-match"
+version = "0.1.0"
+description = "Museum scroll and rubbing vitrine silica-gel grade matching with shard-invariant micro-batch aggregation"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+scroll-gel-match = "scroll_gel_match.cli:main"

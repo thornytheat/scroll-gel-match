@@ -1,0 +1,21 @@
+{
+  "policy_version": "VITRINE-LIMITS-2026Q1",
+  "physical_bounds": {
+    "min_rh_pct": 12.0,
+    "max_rh_pct": 92.0,
+    "min_air_exchange_rate": 0.01,
+    "max_air_exchange_rate": 4.5,
+    "max_rh_deviation_pct": 22.0,
+    "min_volume_to_gel_ratio": 15.0,
+    "max_volume_to_gel_ratio": 450.0,
+    "max_seasonal_temp_span_c": 18.0
+  },
+  "protected_tiers": [
+    "song_yuan_silk",
+    "tang_hemp_scroll",
+    "rare_rubbing"
+  ],
+  "narrow_band_threshold_pct": 2.5,
+  "outlier_mad_sigma": 4.5,
+  "outlier_damping_weight": 0.12
+}
